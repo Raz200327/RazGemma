@@ -3,9 +3,14 @@ import math
 import torch
 from torch import nn
 from torch.functional import F
+import time
+from dotenv import load_dotenv
+from load_gemma2_model import checkpoint_folder, load_gemma2
 
 device = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu"
 print(f"Using {device} device")
+
+load_dotenv()
 
 config = {
     "n_emb": 2304,
@@ -19,14 +24,16 @@ config = {
     "context_len": 8192,
     "sliding_window": 4096,
     "training": True,
+    "device": device
 }
+
 
 
 class RotaryEmbedding(nn.Module):
 
-    def __init__(self, dim, base):
+    def __init__(self, dim, base, device):
         super().__init__()
-
+        self.device = device
         inv_freq = 1.0 / (
             base ** (
                 torch.arange(0, dim, 2).float() / dim
@@ -43,7 +50,7 @@ class RotaryEmbedding(nn.Module):
         angles = torch.outer(
             positions.float(),
             self.inv_freq
-        )
+        ).to(self.device)
 
         cos = angles.cos()[None, None, :, :]
         sin = angles.sin()[None, None, :, :]
@@ -60,18 +67,18 @@ class RotaryEmbedding(nn.Module):
 class Gemma2Embedding(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.config
+        self.config = config
         self.emb = nn.Embedding(config["vocab_size"], config["n_emb"])
 
     def forward(self, x):
 
-        return self.emb(x)/self.config["n_emb"]
+        return self.emb(x) * math.sqrt(self.config["n_emb"])
 
 class Gemma2GQA(nn.Module):
     def __init__(self, config, layer_idx, allowed, positions):
         super().__init__()
         self.config = config
-        self.rope_emb = RotaryEmbedding(config["head_dim"], 10000)
+        self.rope_emb = RotaryEmbedding(config["head_dim"], 10000, config["device"])
         self.q = nn.Linear(config["n_emb"], config["n_query"], bias=False)
         self.kv = nn.Linear(config["n_emb"], config["n_key_val"], bias=False)
         self.out = nn.Linear(config["n_query"], config["n_emb"], bias=False)
@@ -158,38 +165,43 @@ class Gemma2RMSNorm(nn.Module):
 class Gemma2TransformerBlock(nn.Module):
     def __init__(self, config, layer_idx, allowed, positions):
         super().__init__()
-        self.rms = Gemma2RMSNorm(config)
+        self.rms1 = Gemma2RMSNorm(config)
+        self.rms2 = Gemma2RMSNorm(config)
+        self.rms3 = Gemma2RMSNorm(config)
+        self.rms4 = Gemma2RMSNorm(config)
         self.attention = Gemma2GQA(config, layer_idx, allowed, positions)
         self.mlp = Gemma2MLP(config)
     def forward(self, x):
         res1 = x
-        x1 = self.rms(x)
-        x1 = self.attention(x)
-        x2 = res + x1
+        x1 = self.rms1(x)
+        x1 = self.attention(x1)
+        x1 = self.rms2(x1)
+        x2 = res1 + x1
         res2 = x2
-        x3 = self.rms(x2)
+        x3 = self.rms3(x2)
         x3 = self.mlp(x3)
+        x3 = self.rms4(x3)
         return x3 + res2
 
 class Gemma2(nn.Module):
     def __init__(self, config):
+        super().__init__()
         self.emb = Gemma2Embedding(config)
         self.blocks = nn.ModuleList()
         self.rms = Gemma2RMSNorm(config)
-        self.head = nn.Linear(config["n_query"], config["vocab_size"])
 
-        positions = torch.arange(config["context_len"])
+        positions = torch.arange(config["context_len"]).to(config["device"])
         j = positions[None, :]
         i = positions[:, None]
         allowed = j <= i
-        allowed_odd = allowed.clone() & (i - j) < config["sliding_window"]
-        torch.register_buffer("allowed_even", allowed)
-        torch.register_buffer("allowed_odd", allowed_odd)
-        torch.register_buffer("positions", positions)
-        for layer_idx in range(18):
+        allowed_even = allowed & ((i - j) < config["sliding_window"])
+        self.register_buffer("allowed_odd", allowed)
+        self.register_buffer("allowed_even", allowed_even)
+        self.register_buffer("positions", positions)
+        for layer_idx in range(26):
             if config["sliding_window"] is not None and layer_idx % 2 == 0:
                 self.blocks.append(Gemma2TransformerBlock(
-                    config, layer_idx, self.allowed, self.positions
+                    config, layer_idx, self.allowed_even, self.positions
                 ))
             else:
                 self.blocks.append(Gemma2TransformerBlock(
@@ -197,25 +209,19 @@ class Gemma2(nn.Module):
                 ))
     def forward(self, x):
         x = self.emb(x)
-        x = self.blocks(x)
+        for block in self.blocks:
+            x = block(x)
         x = self.rms(x)
-        x = self.head(x)
+        x = F.linear(x, self.emb.emb.weight)
+        x = 30 * torch.tanh(x / 30)
         return x
             
         
 
 
 if __name__ == "__main__":
-    n = torch.arange(config["context_len"])
-    j = n[None, :]
-    i = n[:, None]
-    allowed = j <= i
-    layer_idx = 0
-    if config["sliding_window"] is not None and layer_idx % 2 == 0:
-        allowed &= (i - j) < config["sliding_window"]
+    
+    folder = checkpoint_folder()
+    dtype = getattr(torch, "bfloat16")
+    model = load_gemma2(Gemma2, config, device, dtype, local_dir=folder)
 
-    positions = torch.arange(config["context_len"])
-    model = Gemma2GQA(config, 0, allowed, positions)
-    x = torch.rand(1, 10, 2304)
-    y1 = model(x)
-    print(y1.shape)
